@@ -23,7 +23,7 @@
 //!
 //! Wrap the **complete** `axum::Router` with `Layer::layer` so the shield runs
 //! *before* route matching. `router.layer(ShieldLayer::…)` runs *after*
-//! matching, so unmatched scanner probes never hit the denylist.
+//! Axum chooses a route or fallback.
 //!
 //! ```rust,no_run
 //! use tower::Layer;

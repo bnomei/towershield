@@ -210,8 +210,7 @@ impl std::fmt::Debug for LayerInner {
 /// # Placement
 ///
 /// **Wrap the complete `axum::Router` with `layer(router)`.** Axum's
-/// `Router::layer` runs middleware *after* route matching, so unrouted
-/// probes would bypass the shield.
+/// `Router::layer` runs middleware *after* selecting a route or fallback.
 ///
 /// ```rust,no_run
 /// use tower::Layer;

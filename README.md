@@ -5,13 +5,14 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bnomei/towershield/ci.yml?branch=main)](https://github.com/bnomei/towershield/actions/workflows/ci.yml)
 [![Crates.io Downloads](https://img.shields.io/crates/d/towershield)](https://crates.io/crates/towershield)
 [![License](https://img.shields.io/crates/l/towershield)](https://crates.io/crates/towershield)
+[![Axum / Laravel Rust](https://img.shields.io/badge/Axum_%2F_Laravel_Rust-555)](#installation)
 [![Discord](https://flat.badgen.net/badge/discord/bnomei?color=7289da&icon=discord&label)](https://discordapp.com/users/bnomei)
 [![Buymecoffee](https://flat.badgen.net/badge/icon/donate?icon=buymeacoffee&color=FF813F&label)](https://www.buymeacoffee.com/bnomei)
 
-`towershield` is a small, auditable Rust workspace for rejecting
-high-confidence vulnerability-scanner paths before they reach Axum routes or
-application handlers. It includes a framework-neutral rule engine, a Tower
-middleware layer, and an offline Cloudflare Ruleset Engine exporter.
+TowerShield blocks scanner requests for paths like `/.env` and `/.git/config`
+before they reach your [Axum](#quick-start-with-axum) or [Laravel for Rust](#laravel-for-rust) handlers. It includes a
+framework-neutral rule engine, a Tower middleware layer, and an offline
+Cloudflare Ruleset Engine exporter.
 
 This project is a path denylist, not a general-purpose web application
 firewall (WAF). Use it as one inexpensive layer in a defence-in-depth setup.
@@ -72,11 +73,9 @@ fn main() {
 The resulting service returns `404 Not Found` for a built-in probe such as
 `/.env` and forwards `/api/users` unchanged.
 
-Do not use `router.layer(ShieldLayer::default())` when you need to inspect
-unmatched routes. Axum applies router middleware after route matching, so a
-scanner probe with no matching route can bypass that layer. The complete
-working example demonstrates the preferred wrapping and verifies both blocked
-and allowed requests:
+Wrapping the complete router inspects the request before Axum chooses a route
+or fallback. `router.layer(ShieldLayer::default())` runs after that choice.
+The working example verifies both blocked and allowed requests:
 
 ```bash
 cargo run --example axum --package towershield
@@ -87,6 +86,68 @@ Expected output ends with:
 ```text
 All assertions passed.
 ```
+
+## Laravel for Rust
+
+In the [Laravel for Rust starter](https://github.com/laravel/rust), run `cargo add towershield@0.1`,
+then add this line inside the existing `with_middleware` closure in `src/app.rs`:
+
+```rust
+middleware.prepend(laravel::http::layer(towershield::ShieldLayer::default()));
+```
+
+Keep `laravel serve` and your existing routes. `GET /.env` returns an empty `404`;
+`GET /api/version` still returns the starter's version response.
+
+This uses Laravel's [Tower layer adapter](https://laravel.com/rust/docs/middleware#tower-layers).
+Prepending **globally** checks paths before Laravel dispatches to web routes,
+API routes, static files in `public/`, or the fallback. A block skips the
+remaining middleware, including session startup. The HTTP kernel still runs:
+for example, Laravel assigns a request ID and handles `/up` before global
+middleware. Files served directly by a CDN or reverse proxy never reach this layer.
+
+To distinguish a block from an ordinary missing route, use the
+[block callback](#observe-blocked-requests). If you proxy Vite through this
+server in development, its `/@vite/client` path is denied by default.
+
+<details>
+<summary>Reject requests before Laravel's HTTP kernel (custom Axum server)</summary>
+
+Use this **instead of** registering global middleware if you own the listener
+and want blocked requests to skip Laravel entirely. In the starter, also run
+`cargo add tower@0.5`. Save this as `examples/shielded.rs` and run
+`cargo run --example shielded` with your usual application configuration:
+
+```rust
+use std::net::SocketAddr;
+
+use laravel::axum::{self, ServiceExt, body::Body};
+use tower::Layer;
+use towershield::ShieldLayer;
+
+#[tokio::main]
+async fn main() -> laravel::Result<()> {
+    let app = app::create();
+    let _logs = app.init_logging()?;
+    app.boot().await?;
+
+    let router = app.into_router().into_service::<Body>();
+    let service = ShieldLayer::default().layer(router);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:8000").await?;
+    axum::serve(listener, service.into_make_service_with_connect_info::<SocketAddr>()).await?;
+    Ok(())
+}
+```
+
+Wrapping the booted application's [complete router](https://docs.rs/laravel-rust/0.3.0/laravel/foundation/struct.Application.html#method.into_router)
+keeps even unmatched probes out of Laravel. Allowed requests retain the peer
+address Laravel uses for trusted proxies. This server does not run Laravel's
+connection limit, idle timeout, server ticks, or shutdown sequence. Prefer the
+global middleware recipe to keep `laravel serve` and its server lifecycle.
+
+</details>
+
+Tested with `laravel-rust` 0.3.0 (Rust 1.99 or newer) and `towershield` 0.1.3.
 
 ## Configure rules
 

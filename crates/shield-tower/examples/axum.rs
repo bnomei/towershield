@@ -2,9 +2,8 @@
 //!
 //! Preferred pattern: wrap the **entire** `Router` with
 //! `ShieldLayer::default().layer(router)` so every request is evaluated
-//! before Axum route matching. Using `Router::layer(ShieldLayer…)` alone is
-//! weaker: Axum runs that middleware after matching, so unmatched scanner
-//! probes never enter the layer.
+//! before Axum route matching. `Router::layer` attaches middleware after
+//! Axum selects a route or fallback.
 //!
 //! Run: `cargo run --example axum --package towershield`
 
@@ -57,21 +56,8 @@ async fn main() {
 
     // 3. ── To serve with axum::serve ─────────────────────────────────────
     //
-    //    axum::serve expects a type implementing Service<IncomingStream>.
-    //    Because IncomingStream is Axum-internal, the most practical pattern
-    //    for wrapping at the HTTP/1.1 + HTTP/2 level is to apply the shield
-    //    via axum's Router::layer (which runs after routing for matched
-    //    routes) combined with a fallback that also runs the shield.
-    //
-    //    Example that serves all traffic including fallbacks:
-    //
-    //    let protected = router
-    //        .fallback(|| async { StatusCode::NOT_FOUND })
-    //        .layer(ShieldLayer::default());
-    //    axum::serve(listener, protected).await.unwrap();
-    //
-    //    For full pre-routing interception at the TCP/HTTP level, use
-    //    hyper_util directly (not shown here to avoid the extra dependency).
+    //    let protected = ShieldLayer::default().layer(router.into_service::<axum::body::Body>());
+    //    axum::serve(listener, axum::ServiceExt::into_make_service(protected)).await.unwrap();
 
     println!("All assertions passed.");
 }
