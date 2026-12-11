@@ -19,54 +19,46 @@ use crate::options::HostScope;
 /// `contains "/seg/"` and still return `Some`. Case-insensitive rules wrap
 /// the path field in `lower(...)`.
 pub fn compile_rule_expression(rule: &Rule) -> Option<String> {
-    let case = rule.case_sensitivity;
+    use std::borrow::Cow;
+
+    fn literal(value: &str, insensitive: bool) -> Cow<'_, str> {
+        if insensitive && value.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(value.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(value)
+        }
+    }
+
+    let insensitive = rule.case_sensitivity == CaseSensitivity::Insensitive;
+    let path = if insensitive {
+        "lower(http.request.uri.path)"
+    } else {
+        "http.request.uri.path"
+    };
+    let contains = |value: &str| {
+        if insensitive {
+            format!("lower(http.request.uri.path) contains {value:?}")
+        } else {
+            format!("http.request.uri.path contains {value:?}")
+        }
+    };
     match &rule.matcher {
         PathMatcher::Exact(v) => {
-            let val = v.to_ascii_lowercase();
-            if case == CaseSensitivity::Insensitive {
-                Some(format!("lower(http.request.uri.path) eq {:?}", val))
+            if insensitive {
+                Some(format!(
+                    "lower(http.request.uri.path) eq {:?}",
+                    literal(v, true)
+                ))
             } else {
-                Some(format!("http.request.uri.path eq {:?}", v))
+                Some(format!("http.request.uri.path eq {v:?}"))
             }
         }
-        PathMatcher::Prefix(v) => {
-            let val = if case == CaseSensitivity::Insensitive {
-                v.to_ascii_lowercase()
-            } else {
-                v.clone()
-            };
-            let path_expr = if case == CaseSensitivity::Insensitive {
-                "lower(http.request.uri.path)".to_owned()
-            } else {
-                "http.request.uri.path".to_owned()
-            };
-            Some(format!("starts_with({}, {:?})", path_expr, val))
-        }
-        PathMatcher::Suffix(v) => {
-            let val = if case == CaseSensitivity::Insensitive {
-                v.to_ascii_lowercase()
-            } else {
-                v.clone()
-            };
-            let path_expr = if case == CaseSensitivity::Insensitive {
-                "lower(http.request.uri.path)".to_owned()
-            } else {
-                "http.request.uri.path".to_owned()
-            };
-            Some(format!("ends_with({}, {:?})", path_expr, val))
-        }
-        PathMatcher::Contains(v) => {
-            let val = if case == CaseSensitivity::Insensitive {
-                v.to_ascii_lowercase()
-            } else {
-                v.clone()
-            };
-            if case == CaseSensitivity::Insensitive {
-                Some(format!("lower(http.request.uri.path) contains {:?}", val))
-            } else {
-                Some(format!("http.request.uri.path contains {:?}", val))
-            }
-        }
+        PathMatcher::Prefix(v) => Some(format!(
+            "starts_with({path}, {:?})",
+            literal(v, insensitive)
+        )),
+        PathMatcher::Suffix(v) => Some(format!("ends_with({path}, {:?})", literal(v, insensitive))),
+        PathMatcher::Contains(v) => Some(contains(&literal(v, insensitive))),
         // Core `*` stays in-segment; Cloudflare `*` crosses `/`. Core `**`
         // has no safe CF encoding (consecutive wildcards rejected). Skip so
         // the exporter never claims exact wildcard parity at the edge.
@@ -74,21 +66,12 @@ pub fn compile_rule_expression(rule: &Rule) -> Option<String> {
         PathMatcher::Segment(v) => {
             // No native segment op: approximate as contains "/seg/" (see
             // crate::parity). Callers still get a fragment plus a soft diagnostic.
-            let val = if case == CaseSensitivity::Insensitive {
-                format!("/{}/", v.to_ascii_lowercase())
-            } else {
-                format!("/{}/", v)
-            };
-            if case == CaseSensitivity::Insensitive {
-                Some(format!("lower(http.request.uri.path) contains {:?}", val))
-            } else {
-                Some(format!("http.request.uri.path contains {:?}", val))
-            }
+            Some(contains(&format!("/{}/", literal(v, insensitive))))
         }
         #[cfg(feature = "regex")]
         PathMatcher::Regex(v) => {
             // Caller must enforce plan regex capability; we only lower syntax.
-            if case == CaseSensitivity::Insensitive {
+            if insensitive {
                 Some(format!(
                     "http.request.uri.path matches {:?}",
                     format!("(?i:{v})")
@@ -114,6 +97,26 @@ pub fn host_scope_expr(scope: &HostScope) -> Option<String> {
     }
 }
 
+const HOST_AND: &str = " and\n";
+const GROUP_OPEN: &str = "(\n    ";
+const GROUP_OR: &str = " or\n    ";
+const GROUP_CLOSE: &str = "\n)";
+
+/// Rendered byte length of a nonempty batch, given the sum of its fragment lengths.
+pub(crate) fn combined_expression_len(
+    count: usize,
+    fragment_bytes: usize,
+    host_prefix: Option<&str>,
+) -> usize {
+    let host_bytes = host_prefix.map_or(0, |host| host.len() + HOST_AND.len());
+    let group_bytes = if count > 1 {
+        GROUP_OPEN.len() + (count - 1) * GROUP_OR.len() + GROUP_CLOSE.len()
+    } else {
+        0
+    };
+    host_bytes + fragment_bytes + group_bytes
+}
+
 /// Join path fragments with `or`, optionally requiring a host-scope prefix.
 ///
 /// # Panics
@@ -125,21 +128,29 @@ pub fn combine_expressions(fragments: &[String], host_prefix: Option<&str>) -> S
         !fragments.is_empty(),
         "cannot combine empty expression list"
     );
-    let body = if fragments.len() == 1 {
-        fragments[0].clone()
-    } else {
-        let joined = fragments
-            .iter()
-            .map(|f| format!("    {}", f))
-            .collect::<Vec<_>>()
-            .join(" or\n");
-        format!("(\n{}\n)", joined)
-    };
-
-    match host_prefix {
-        Some(hp) => format!("{} and\n{}", hp, body),
-        None => body,
+    let len = combined_expression_len(
+        fragments.len(),
+        fragments.iter().map(String::len).sum(),
+        host_prefix,
+    );
+    let mut expression = String::with_capacity(len);
+    if let Some(host) = host_prefix {
+        expression.push_str(host);
+        expression.push_str(HOST_AND);
     }
+    if fragments.len() > 1 {
+        expression.push_str(GROUP_OPEN);
+    }
+    expression.push_str(&fragments[0]);
+    if fragments.len() > 1 {
+        for fragment in &fragments[1..] {
+            expression.push_str(GROUP_OR);
+            expression.push_str(fragment);
+        }
+        expression.push_str(GROUP_CLOSE);
+    }
+    debug_assert_eq!(expression.len(), len);
+    expression
 }
 
 #[cfg(test)]

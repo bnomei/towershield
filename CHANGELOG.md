@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Performance
+
+- Reduced the time spent checking ordinary requests. In our warm core benchmark,
+  the eight-path batch went from 45.1 µs in 0.1.4 to 735 ns in 0.2.0 (about
+  61× faster). First-rule hits changed little. See the [per-path results and
+  reproduction command](README.md#measured-request-cost).
+- Indexed compatible deny rules and shared compiled tables across clones.
+  Eligible custom rule sets can skip impossible exact matches by decoded path
+  length, and `**` wildcard rules with a fixed ending check that suffix directly.
+  The built-in rules, allow priority, and first matching deny remain unchanged.
+- Reduced temporary allocations when packing offline Cloudflare exports and
+  rendering reports. Exported rules and diagnostics retain their previous meaning.
+
 ## [0.1.4] - 2026-12-09
 
 ### Documentation
@@ -176,7 +191,8 @@ follows:
 Applications that are concerned about unexpected blocking from new rules
 should pin an exact version and review rule changes before upgrading.
 
-[Unreleased]: https://github.com/bnomei/towershield/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/bnomei/towershield/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/bnomei/towershield/compare/v0.1.4...v0.2.0
 [0.1.4]: https://github.com/bnomei/towershield/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/bnomei/towershield/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/bnomei/towershield/compare/v0.1.1...v0.1.2

@@ -11,15 +11,13 @@ use crate::{
     matcher::{CaseSensitivity, MatchKind, PathMatcher},
     rule::{Rule, RuleDisposition},
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "regex")]
-use regex::{Regex, RegexBuilder};
-
-use thiserror::Error;
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 
 #[cfg(all(feature = "rayon", feature = "regex"))]
 const PARALLEL_REGEX_COMPILE_THRESHOLD: usize = 256;
@@ -124,10 +122,25 @@ impl RuleSet {
                 RuleDisposition::Deny => deny_rules.push(compiled),
             }
         }
-        Ok(CompiledRuleSet {
-            allow_rules: allow_rules.into(),
-            deny_rules: deny_rules.into(),
-        })
+        let deny_index = build_deny_index(&deny_rules);
+        let remaining = &deny_rules[deny_index.as_ref().map_or(0, |(_, len)| *len)..];
+        let remaining_case = remaining.split_first().and_then(|(first, rest)| {
+            rest.iter()
+                .all(|r| r.case == first.case)
+                .then_some(first.case)
+        });
+        let exact_tail_lengths = if deny_index.is_some() && remaining_case.is_some() {
+            exact_lengths(remaining)
+        } else {
+            None
+        };
+        Ok(CompiledRuleSet(Arc::new(CompiledTables {
+            deny_index,
+            remaining_case,
+            exact_tail_lengths,
+            allow_rules,
+            deny_rules,
+        })))
     }
 }
 
@@ -168,12 +181,21 @@ fn lower_rule(rule: Rule) -> Result<Option<(RuleDisposition, CompiledRule)>, Com
 /// Raised only for invalid regex patterns when the `regex` feature is
 /// enabled. Exact, prefix, suffix, segment, contains, and wildcard matchers
 /// always compile.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum CompileError {
     /// A regex matcher pattern failed to compile (requires the `regex` feature).
-    #[error("invalid regex in rule: {0}")]
     InvalidRegex(String),
 }
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRegex(reason) => write!(f, "invalid regex in rule: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for CompileError {}
 
 /// One rule after compile-time normalisation (case fold, regex build).
 #[derive(Debug, Clone)]
@@ -184,6 +206,17 @@ struct CompiledRule {
     case: CaseSensitivity,
     inner: CompiledMatcher,
     builtin: bool,
+}
+
+impl CompiledRule {
+    fn block(&self) -> ShieldDecision {
+        ShieldDecision::Block(ShieldMatch {
+            rule_id: self.id.clone(),
+            group: self.group.clone(),
+            match_kind: self.match_kind,
+            is_builtin: self.builtin,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -246,10 +279,193 @@ impl CompiledMatcher {
 /// Startup-compiled rules ready for per-request evaluation.
 ///
 /// Cheap to clone: compiled allow and deny tables are shared via [`Arc`].
-#[derive(Debug, Clone)]
-pub struct CompiledRuleSet {
-    allow_rules: Arc<[CompiledRule]>,
-    deny_rules: Arc<[CompiledRule]>,
+#[derive(Clone)]
+pub struct CompiledRuleSet(Arc<CompiledTables>);
+
+impl std::fmt::Debug for CompiledRuleSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompiledRuleSet")
+            .field("allow_rules", &self.0.allow_rules)
+            .field("deny_rules", &self.0.deny_rules)
+            .finish()
+    }
+}
+
+struct CompiledTables {
+    allow_rules: Vec<CompiledRule>,
+    deny_rules: Vec<CompiledRule>,
+    deny_index: Option<(DenyIndex, usize)>,
+    // None for a mixed or empty remainder; neither permits eager case selection.
+    remaining_case: Option<CaseSensitivity>,
+    exact_tail_lengths: Option<Box<[usize]>>,
+}
+
+fn exact_lengths(rules: &[CompiledRule]) -> Option<Box<[usize]>> {
+    // Short tails cost less to scan than to index separately.
+    if rules.len() < 64 {
+        return None;
+    }
+    let mut lengths = std::collections::BTreeSet::new();
+    for rule in rules {
+        let CompiledMatcher::Exact(key) = &rule.inner else {
+            return None;
+        };
+        lengths.insert(key.len());
+    }
+    Some(lengths.into_iter().collect())
+}
+
+// Indexes cover rules 1..prefix_len; rule zero is always tested directly.
+enum DenyIndex {
+    Exact {
+        lookup: HashMap<String, usize>,
+        min_len: usize,
+        max_len: usize,
+    },
+    LiteralCandidates(Box<[([u8; 4], usize)]>),
+    #[cfg(feature = "regex")]
+    Patterns(RegexSet),
+}
+
+const DENY_INDEX_TEXT_BUDGET: usize = 128 * 1024;
+
+fn build_deny_index(rules: &[CompiledRule]) -> Option<(DenyIndex, usize)> {
+    let prefix = &rules[..rules.len().min(4096)];
+    if prefix.len() < 32 {
+        return None;
+    }
+    if prefix.len() < rules.len() {
+        let first = &prefix[0];
+        if first.match_kind != MatchKind::Exact {
+            return None;
+        }
+        let mut budget = DENY_INDEX_TEXT_BUDGET;
+        for rule in &prefix[1..] {
+            let CompiledMatcher::Exact(key) = &rule.inner else {
+                return None;
+            };
+            if rule.case != first.case {
+                return None;
+            }
+            budget = budget.checked_sub(key.len())?;
+        }
+    }
+    let rules = prefix;
+    // Select the longest representable prefix before building anything. Rule
+    // zero is direct; short literals constrain only the four-byte index.
+    let end = 1 + rules[1..]
+        .iter()
+        .take_while(|r| {
+            r.case == rules[0].case
+                && !matches!(
+                    r.match_kind,
+                    MatchKind::Contains | MatchKind::Segment | MatchKind::Wildcard
+                )
+        })
+        .count();
+    if end < 32 {
+        return None;
+    }
+    let rules = &rules[..end];
+    #[cfg(feature = "regex")]
+    if rules[1..].iter().any(|r| r.match_kind == MatchKind::Regex) {
+        return build_deny_set(rules).map(|set| (DenyIndex::Patterns(set), end));
+    }
+    let exact_end = rules
+        .iter()
+        .take_while(|r| r.match_kind == MatchKind::Exact)
+        .count();
+    let literal_end = if exact_end == end {
+        end
+    } else {
+        1 + rules[1..]
+            .iter()
+            .take_while(|r| literal_key(&r.inner).is_some())
+            .count()
+    };
+    if exact_end.max(literal_end) < 32 {
+        return None;
+    }
+    if exact_end >= literal_end {
+        let mut budget = DENY_INDEX_TEXT_BUDGET;
+        let mut lookup = HashMap::with_capacity(exact_end - 1);
+        let mut min_len = usize::MAX;
+        let mut max_len = 0;
+        for (i, rule) in rules[1..exact_end].iter().enumerate() {
+            let CompiledMatcher::Exact(key) = &rule.inner else {
+                return None;
+            };
+            budget = budget.checked_sub(key.len())?;
+            min_len = min_len.min(key.len());
+            max_len = max_len.max(key.len());
+            lookup.entry(key.clone()).or_insert(i);
+        }
+        return Some((
+            DenyIndex::Exact {
+                lookup,
+                min_len,
+                max_len,
+            },
+            exact_end,
+        ));
+    }
+    // Don't build an automaton just for literals (including a literal-only tail).
+    #[cfg(feature = "regex")]
+    {
+        if !matches!(
+            rules[0].match_kind,
+            MatchKind::Exact | MatchKind::Prefix | MatchKind::Suffix
+        ) {
+            return None;
+        }
+    }
+    let mut pairs = Vec::with_capacity(literal_end - 1);
+    for (i, rule) in rules[1..literal_end].iter().enumerate() {
+        pairs.push((*literal_key(&rule.inner)?, i));
+    }
+    pairs.sort_unstable(); // Equal keys are now in declaration order.
+    Some((
+        DenyIndex::LiteralCandidates(pairs.into_boxed_slice()),
+        literal_end,
+    ))
+}
+
+fn literal_key(matcher: &CompiledMatcher) -> Option<&[u8; 4]> {
+    match matcher {
+        CompiledMatcher::Exact(s) | CompiledMatcher::Prefix(s) => s.as_bytes().first_chunk(),
+        CompiledMatcher::Suffix(s) => s.as_bytes().last_chunk(),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "regex")]
+fn build_deny_set(rules: &[CompiledRule]) -> Option<RegexSet> {
+    let case = rules[0].case;
+    let mut budget = DENY_INDEX_TEXT_BUDGET;
+    let mut patterns = Vec::with_capacity(rules.len() - 1);
+    for rule in &rules[1..] {
+        use CompiledMatcher::*;
+        let (start, text, end) = match &rule.inner {
+            Exact(s) => (r"\A", s.as_str(), r"\z"),
+            Prefix(s) => (r"\A", s.as_str(), ""),
+            Suffix(s) => ("", s.as_str(), r"\z"),
+            Regex(re) => ("", re.as_str(), ""),
+            _ => return None,
+        };
+        budget = budget.checked_sub(text.len())?;
+        patterns.push(if matches!(rule.inner, Regex(_)) {
+            text.to_owned()
+        } else {
+            // Both sides of a literal comparison already have the right case.
+            format!("(?-i){start}{}{end}", regex::escape(text))
+        });
+    }
+    RegexSetBuilder::new(patterns)
+        .case_insensitive(case == CaseSensitivity::Insensitive)
+        .unicode(false)
+        .size_limit(1 << 20)
+        .build()
+        .ok()
 }
 
 impl CompiledRuleSet {
@@ -263,22 +479,81 @@ impl CompiledRuleSet {
     /// The request body and headers are never consulted; only
     /// [`InspectionPath`] forms participate.
     pub fn evaluate(&self, path: &InspectionPath<'_>) -> ShieldDecision {
+        let tables = &self.0;
         // Pass 1 – allow rules are absolute exclusions.
-        for rule in self.allow_rules.iter() {
+        for rule in &tables.allow_rules {
             if rule.inner.matches(path.for_case(rule.case)) {
                 return ShieldDecision::Allow;
             }
         }
 
         // Pass 2 – deny rules.
-        for rule in self.deny_rules.iter() {
+        let mut remaining = tables.deny_rules.as_slice();
+        if let Some((index, len)) = &tables.deny_index {
+            let first = &tables.deny_rules[0];
+            let text = path.for_case(first.case);
+            if first.inner.matches(text) {
+                return first.block();
+            }
+            let hit = match index {
+                DenyIndex::Exact {
+                    lookup,
+                    min_len,
+                    max_len,
+                } => {
+                    if (*min_len..=*max_len).contains(&text.len()) {
+                        lookup.get(text).copied()
+                    } else {
+                        None
+                    }
+                }
+                DenyIndex::LiteralCandidates(pairs) => {
+                    let bytes = text.as_bytes();
+                    let first = |key: &[u8; 4]| {
+                        let start = pairs.partition_point(|(k, _)| k < key);
+                        pairs[start..]
+                            .iter()
+                            .take_while(|(k, _)| k == key)
+                            .map(|&(_, i)| i)
+                            .find(|&i| tables.deny_rules[i + 1].inner.matches(text))
+                    };
+                    let head = bytes.first_chunk();
+                    let tail = bytes.last_chunk();
+                    head.and_then(first)
+                        .into_iter()
+                        .chain(tail.filter(|k| Some(*k) != head).and_then(first))
+                        .min()
+                }
+                // Set matches are ordered by pattern index, not position in the path.
+                #[cfg(feature = "regex")]
+                DenyIndex::Patterns(set) if set.is_match(text) => set.matches(text).iter().next(),
+                #[cfg(feature = "regex")]
+                DenyIndex::Patterns(_) => None,
+            };
+            if let Some(i) = hit {
+                return tables.deny_rules[i + 1].block();
+            }
+            remaining = &remaining[*len..];
+        }
+        if let Some(case) = tables.remaining_case {
+            let text = path.for_case(case);
+            if tables
+                .exact_tail_lengths
+                .as_ref()
+                .is_some_and(|lengths| lengths.binary_search(&text.len()).is_err())
+            {
+                return ShieldDecision::Allow;
+            }
+            for rule in remaining {
+                if rule.inner.matches(text) {
+                    return rule.block();
+                }
+            }
+            return ShieldDecision::Allow;
+        }
+        for rule in remaining {
             if rule.inner.matches(path.for_case(rule.case)) {
-                return ShieldDecision::Block(ShieldMatch {
-                    rule_id: rule.id.clone(),
-                    group: rule.group.clone(),
-                    match_kind: rule.match_kind,
-                    is_builtin: rule.builtin,
-                });
+                return rule.block();
             }
         }
 
@@ -375,6 +650,12 @@ fn wildcard_match(tokens: &[WildToken], path: &str) -> bool {
             false
         }
         WildToken::DoubleStar => {
+            if tokens.len() == 1 {
+                return true;
+            }
+            if let [WildToken::Literal(lit)] = &tokens[1..] {
+                return path.ends_with(lit.as_str());
+            }
             // Same, but the prefix may include `/` (split only on char boundaries).
             for n in 0..=path.len() {
                 if !path.is_char_boundary(n) {
@@ -568,6 +849,177 @@ mod tests {
             ShieldDecision::Block(_)
         ));
         assert_eq!(eval(vec![rule], "/admin"), ShieldDecision::Allow);
+    }
+
+    #[test]
+    fn large_exact_list_preserves_winning_rule_and_allow_priority() {
+        let mut rules = RuleSet::new().push(deny_exact("/first"));
+        for i in 0..63 {
+            rules = rules.push(deny_exact(&format!("/tenant/{i}")));
+        }
+        let late = Rule::deny(
+            "tenant.last",
+            RuleGroup::Debug,
+            "",
+            PathMatcher::Exact("/tenant/63".into()),
+        )
+        .builtin();
+        let expected_late = eval(vec![late.clone()], "/tenant/63");
+        rules = rules
+            .push(deny_exact("/FIRST").builtin())
+            .push(late)
+            .push(deny_exact("/TENANT/63"))
+            .push(Rule::allow(
+                "a",
+                RuleGroup::Debug,
+                "",
+                PathMatcher::Exact("/tenant/0".into()),
+            ));
+        let homogeneous = rules.clone().compile().unwrap();
+        let mixed = rules
+            .push(deny_exact("/Case").with_case_sensitivity(CaseSensitivity::Sensitive))
+            .push(deny_prefix("/Case").with_case_sensitivity(CaseSensitivity::Sensitive))
+            .push(deny_prefix("/TENANT/63"))
+            .compile()
+            .unwrap();
+        for set in [&homogeneous, &mixed] {
+            assert_eq!(set.evaluate(&InspectionPath::new("/FIRST")), block());
+            assert_eq!(
+                set.evaluate(&InspectionPath::new("/TENANT/63")),
+                expected_late
+            );
+            for path in ["/TENANT/0", "/tenant/64", "/case"] {
+                assert_eq!(
+                    set.evaluate(&InspectionPath::new(path)),
+                    ShieldDecision::Allow
+                );
+            }
+        }
+        assert_eq!(mixed.evaluate(&InspectionPath::new("/Case")), block());
+    }
+
+    #[test]
+    fn tail_matchers_end_a_prefix_without_skipping_later_rules() {
+        let compiled = DEFAULT_RULES
+            .get()
+            .push(deny_exact("/x"))
+            .push(deny_segment("draft"))
+            .push(deny_contains("draft"))
+            .compile()
+            .unwrap();
+        for (raw, winning) in [
+            ("/x", deny_exact("/x")),
+            ("/art/draft", deny_segment("draft")),
+            ("/art/drafts", deny_contains("draft")),
+        ] {
+            assert_eq!(
+                compiled.evaluate(&InspectionPath::new(raw)),
+                eval(vec![winning], raw)
+            );
+        }
+    }
+
+    #[test]
+    fn an_exact_prefix_can_include_keys_too_short_for_literal_candidates() {
+        for count in [32, 4096] {
+            let mut rules = RuleSet::new();
+            rules.rules.resize(count, deny_exact("/x"));
+            let tail = deny_prefix("/Art").with_case_sensitivity(CaseSensitivity::Sensitive);
+            let compiled = rules.push(tail.clone()).compile().unwrap();
+            assert_eq!(
+                compiled.evaluate(&InspectionPath::new("/Artist")),
+                eval(vec![tail], "/Artist")
+            );
+            assert_eq!(
+                compiled.evaluate(&InspectionPath::new("/artist")),
+                ShieldDecision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn large_exact_tail_checks_decoded_keys_and_later_non_exact_rules() {
+        let mut rules = RuleSet::new();
+        rules.rules.resize(4096, deny_exact("/first"));
+        rules.rules.resize(4096 + 63, deny_exact("/second"));
+        let rules = rules.push(deny_exact("/art"));
+        let exact = rules.clone().compile().unwrap();
+        assert_eq!(exact.evaluate(&InspectionPath::new("/%41rt")), block());
+        assert_eq!(
+            exact.evaluate(&InspectionPath::new("/arm")),
+            ShieldDecision::Allow
+        );
+
+        let mixed = rules.push(deny_prefix("/art/")).compile().unwrap();
+        let path = "/art/collection/spring";
+        assert_eq!(
+            mixed.evaluate(&InspectionPath::new(path)),
+            eval(vec![deny_prefix("/art/")], path)
+        );
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn large_deny_list_still_rejects_an_invalid_regex() {
+        let mut rules = RuleSet::new();
+        rules.rules.resize(64, deny_exact("/safe-to-compile"));
+        let rules = rules.push(Rule::deny(
+            "bad",
+            RuleGroup::Debug,
+            "",
+            PathMatcher::Regex("(".into()),
+        ));
+        assert!(matches!(
+            rules.compile(),
+            Err(CompileError::InvalidRegex(_))
+        ));
+    }
+
+    #[test]
+    fn appending_duplicate_denies_preserves_mixed_matcher_results() {
+        for case in [CaseSensitivity::Sensitive, CaseSensitivity::Insensitive] {
+            let rules = [
+                deny_exact("/first.php"),
+                deny_suffix(".php"),
+                deny_prefix("/a[b"),
+                deny_exact("/É+"),
+                #[cfg(feature = "regex")]
+                Rule::deny(
+                    "re",
+                    RuleGroup::Debug,
+                    "",
+                    PathMatcher::Regex(r"^/A(?-i:b)$".into()),
+                ),
+            ];
+            let mut authored = rules.into_iter().fold(RuleSet::new(), |rs, r| {
+                rs.push(r.with_case_sensitivity(case))
+            });
+            let small = authored.clone().compile().unwrap();
+            let duplicate = authored.rules[0].clone();
+            authored.rules.resize(64, duplicate);
+            let large = authored.compile().unwrap();
+            for raw in [
+                "/first.php",
+                "/a[b.php",
+                "/a[bx",
+                "/xa[bx",
+                "/x.php%0A",
+                "/É+",
+                "/é+",
+                "/é",
+                "/ab",
+                "/AB",
+                "/Ab",
+                "/miss",
+            ] {
+                let path = InspectionPath::new(raw);
+                assert_eq!(
+                    large.evaluate(&path),
+                    small.evaluate(&path),
+                    "{case:?} {raw}"
+                );
+            }
+        }
     }
 
     #[cfg(feature = "regex")]

@@ -70,37 +70,32 @@ pub struct ExportReport {
 impl ExportReport {
     /// Render a plain-text inclusion/diagnostic report for CLI stdout or CI logs.
     pub fn to_string_report(&self) -> String {
-        let mut out = String::new();
-        out.push_str("=== Cloudflare Export Report ===\n");
-        out.push_str(&format!(
-            "Included source rules : {}\n",
-            self.included_rule_ids.len()
-        ));
-        out.push_str(&format!(
-            "Disabled source rules : {}\n",
-            self.disabled_rule_ids.len()
-        ));
-        out.push_str(&format!(
-            "Generated CF rules    : {}\n",
-            self.cloudflare_rule_count
-        ));
-        out.push_str(&format!(
-            "Hostname scope        : {}\n",
-            self.hostname_scope
-        ));
-        out.push_str(&format!("Regex used            : {}\n", self.used_regex));
+        use std::fmt::Write as _;
+
+        let mut out = format!(
+            "=== Cloudflare Export Report ===\n\
+             Included source rules : {}\n\
+             Disabled source rules : {}\n\
+             Generated CF rules    : {}\n\
+             Hostname scope        : {}\n\
+             Regex used            : {}\n",
+            self.included_rule_ids.len(),
+            self.disabled_rule_ids.len(),
+            self.cloudflare_rule_count,
+            self.hostname_scope,
+            self.used_regex,
+        );
         if !self.expression_lengths.is_empty() {
-            out.push_str(&format!(
-                "Expression lengths    : {:?}\n",
-                self.expression_lengths
-            ));
+            writeln!(out, "Expression lengths    : {:?}", self.expression_lengths)
+                .expect("writing to String cannot fail");
         }
         if !self.diagnostics.is_empty() {
             out.push_str("\nDiagnostics:\n");
             for d in &self.diagnostics {
-                out.push_str(&format!("  [{}] {}\n", d.rule_id, d.message));
+                writeln!(out, "  [{}] {}", d.rule_id, d.message)
+                    .expect("writing to String cannot fail");
                 if let Some(s) = &d.suggestion {
-                    out.push_str(&format!("    Suggestion: {}\n", s));
+                    writeln!(out, "    Suggestion: {s}").expect("writing to String cannot fail");
                 }
             }
         }

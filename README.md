@@ -14,6 +14,11 @@ before they reach your [Axum](#quick-start-with-axum) or [Laravel for Rust](#lar
 framework-neutral rule engine, a Tower middleware layer, and an offline
 Cloudflare Ruleset Engine exporter.
 
+**TowerShield 0.2.0 is 61× faster than 0.1.4** in our [eight-path benchmark](#measured-request-cost):
+the core checked four allowed paths and four blocked paths in **735 nanoseconds total**.
+Checking a single allowed API path (`/api/v1/users/42`) took **58 nanoseconds**.
+These timings cover the path check with built-in rules already compiled, before routing or handler work.
+
 This project is a path denylist, not a general-purpose web application
 firewall (WAF). Use it as one inexpensive layer in a defence-in-depth setup.
 
@@ -39,7 +44,7 @@ Add the Tower middleware to your application:
 
 ```toml
 [dependencies]
-towershield = "0.1"
+towershield = "0.2"
 ```
 
 Add `towershield-core` when you want to construct or serialize rules directly,
@@ -48,8 +53,8 @@ package and Rust library names follow the same `towershield*` family:
 
 ```toml
 [dependencies]
-towershield-core = "0.1"
-towershield-cloudflare = "0.1"
+towershield-core = "0.2"
+towershield-cloudflare = "0.2"
 ```
 
 ## Quick start with Axum
@@ -89,7 +94,7 @@ All assertions passed.
 
 ## Laravel for Rust
 
-In the [Laravel for Rust starter](https://github.com/laravel/rust), run `cargo add towershield@0.1`,
+In the [Laravel for Rust starter](https://github.com/laravel/rust), run `cargo add towershield@0.2`,
 then add this line inside the existing `with_middleware` closure in `src/app.rs`:
 
 ```rust
@@ -388,15 +393,15 @@ Regex support is on by default because it materially improves the built-in
 coverage. To remove the regex dependency from the Tower middleware:
 
 ```toml
-towershield = { version = "0.1", default-features = false, features = ["tracing"] }
+towershield = { version = "0.2", default-features = false, features = ["tracing"] }
 ```
 
 For `towershield-core` or `towershield-cloudflare`, re-enable `serde` explicitly
 if you still need serialization:
 
 ```toml
-towershield-core = { version = "0.1", default-features = false, features = ["serde"] }
-towershield-cloudflare = { version = "0.1", default-features = false, features = ["serde"] }
+towershield-core = { version = "0.2", default-features = false, features = ["serde"] }
+towershield-cloudflare = { version = "0.2", default-features = false, features = ["serde"] }
 ```
 
 This does **not** disable TowerShield. The conservative exact, prefix, suffix,
@@ -423,9 +428,16 @@ The built-in rules compile once per process and are shared by default layers.
 Custom rule sets compile when their layer is built. Ordinary lowercase,
 unencoded paths borrow the URI path and allocate nothing during inspection;
 percent-decoding and ASCII case folding allocate lazily only when required.
-Allow and deny rules live in separate compiled tables, so the common built-in
-deny-only set is scanned once. A blocked decision owns its match metadata and
-returns before invoking the inner service.
+Allow rules are checked first. The built-in denylist checks its first rule
+directly, then uses an index to find the earliest matching rule. Eligible
+custom denylists can index an initial run of compatible rules with the same
+case policy. For example, appending a substring rule to the defaults keeps
+the defaults indexed. On an index miss, evaluation checks the remaining denies
+in declaration order. If every remaining rule matches an exact path, a large
+remainder can be skipped when none of its paths has the request's decoded byte
+length. Index size limits never limit rule coverage. Without an index the
+shield scans the denies in order. A blocked decision owns its match metadata
+and returns before invoking the inner service.
 
 The optional `rayon` feature is intentionally narrow: it activates only when
 an enabled custom set contains at least 256 regex rules. Exact, prefix, suffix,
@@ -433,9 +445,35 @@ and ordinary-sized sets remain sequential, and request evaluation is never
 parallelized. This keeps Rayon scheduling and memory overhead away from the
 latency-sensitive request path.
 
-Run `cargo bench -p towershield-core --bench core_checker` for the core matcher,
-including allocation counts and peak live bytes. Benchmark your own custom
-rule set and traffic shape before relying on a latency or throughput target.
+### Measured request cost
+
+We ran the [same core benchmark](crates/shield-core/benches/core_checker.rs)
+on 0.1.4 and 0.2.0 with the default features. Each iteration starts with a raw
+path, builds its inspection form, and evaluates the compiled built-in rules.
+
+| Warm core workload | 0.1.4 | 0.2.0 |
+| --- | ---: | ---: |
+| Allow `/api/v1/users/42` | 17.4 µs | 58 ns |
+| Block `/.env` on the first rule | 34 ns | 36 ns |
+| Decode `/%2eenv` and block it | 53 ns | 59 ns |
+| Block `/.codex/auth.json` on a later rule | 978 ns | 298 ns |
+| Eight paths, four allowed and four blocked (whole batch) | 45.1 µs | 735 ns |
+
+The biggest gain is on paths that used to scan many rules. The first-rule block
+was already cheap. Building the indexes costs extra at startup; construct the
+layer once and reuse it. These numbers exclude compilation, HTTP, the network,
+and your handler. CPU, build profile, Cargo feature unification, and traffic mix
+can all change the result.
+
+We used one pinned CPU in a Linux x86-64 orb (2.60 GHz Intel Xeon, Rust 1.97.1).
+The table reports the median of six run medians per version, alternating which
+version ran first. To measure the same cases on your hardware, run this in each
+checkout:
+
+```bash
+cargo bench --locked -p towershield-core --bench core_checker -- \
+  inspect_and_evaluate mixed_request_batch --sample-count 100 --sample-size 256
+```
 
 ## Project maintenance
 

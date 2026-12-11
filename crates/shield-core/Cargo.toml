@@ -25,7 +25,6 @@ regex = ["dep:regex"]
 rayon = ["dep:rayon", "regex"]
 
 [dependencies]
-thiserror = { workspace = true }
 serde = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }

@@ -1393,116 +1393,137 @@ fn build_default_rules() -> RuleSet {
             "Block Windsurf MCP configuration at any depth",
             suffix!("/.codeium/windsurf/mcp_config.json")
         ),
-    ];
-
-    // Broader nested-path and filename-family coverage. Keeping these rules
-    // behind the default-on `regex` feature gives dependency-minimal builds a
-    // smaller rule set while retaining the exact/prefix baseline above.
-    #[cfg(feature = "regex")]
-    let rules = {
-        let mut rules = rules;
-        rules.extend([
+        // Broader nested-path and filename-family coverage.
+        #[cfg(feature = "regex")]
         deny!(
             "regex.secrets_nested",
             RuleGroup::Secrets,
             "Block nested secret dotfiles and environment variants",
-            regex!(r"(?:^|/)(?:\.(?:env(?:\.[A-Za-z0-9._-]+)?|npmrc|yarnrc(?:\.yml)?|pypirc|netrc|pgpass|htpasswd|git-credentials)|bunfig\.toml)$")
+            regex!(
+                r"(?:^|/)(?:\.(?:env(?:\.[A-Za-z0-9._-]+)?|npmrc|yarnrc(?:\.yml)?|pypirc|netrc|pgpass|htpasswd|git-credentials)|bunfig\.toml)$"
+            )
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.source_control_nested",
             RuleGroup::SourceControl,
             "Block nested source-control metadata",
             regex!(r"(?:^|/)\.(?:git/(?:HEAD|config|index)|svn/(?:entries|wc\.db)|hg/hgrc)$")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.cloud_credentials_nested",
             RuleGroup::CloudCredentials,
             "Block nested cloud credential files",
-            regex!(r"(?:^|/)(?:\.aws/(?:credentials|config)|\.config/gcloud/(?:credentials\.db|access_tokens\.db)|gcp-credentials\.json|service-account\.json)$")
+            regex!(
+                r"(?:^|/)(?:\.aws/(?:credentials|config)|\.config/gcloud/(?:credentials\.db|access_tokens\.db)|gcp-credentials\.json|service-account\.json)$"
+            )
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.ssh_keys_nested",
             RuleGroup::SshKeys,
             "Block nested SSH identity and trust files",
             regex!(r"(?:^|/)(?:id_(?:rsa|dsa|ecdsa|ed25519)|authorized_keys|known_hosts)$")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.build_manifests_nested",
             RuleGroup::BuildManifests,
             "Block nested build and deployment manifests",
-            regex!(r"(?:^|/)(?:terraform\.tfstate(?:\.[A-Za-z0-9._-]+)?|terraform\.tfvars|Dockerfile|docker-compose\.ya?ml)$")
+            regex!(
+                r"(?:^|/)(?:terraform\.tfstate(?:\.[A-Za-z0-9._-]+)?|terraform\.tfvars|Dockerfile|docker-compose\.ya?ml)$"
+            )
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.framework_backups_nested",
             RuleGroup::FrameworkConfig,
             "Block nested PHP framework configuration backups",
-            regex!(r"(?:^|/)(?:wp-config|config|settings)\.php\.(?:bak|backup|old|orig|save|swp|tmp)$")
+            regex!(
+                r"(?:^|/)(?:wp-config|config|settings)\.php\.(?:bak|backup|old|orig|save|swp|tmp)$"
+            )
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.javascript_manifests_nested",
             RuleGroup::JavaScript,
             "Block nested JavaScript package and compiler manifests",
-            regex!(r"(?:^|/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|jsconfig\.json|tsconfig\.json)$")
+            regex!(
+                r"(?:^|/)(?:package(?:-lock)?\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|jsconfig\.json|tsconfig\.json)$"
+            )
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.javascript_configs_nested",
             RuleGroup::JavaScript,
             "Block nested JavaScript framework and bundler configuration",
             regex!(r"(?:^|/)(?:next|vite|webpack|babel)\.config\.(?:js|cjs|mjs|ts|cts|mts)$")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.javascript_debug_nested",
             RuleGroup::JavaScript,
             "Block nested package-manager debug metadata",
             regex!(r"(?:^|/)(?:npm-debug\.log(?:\.[0-9]+)?|\.yarn-integrity)$")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.wordpress_nested",
             RuleGroup::WordPress,
             "Block WordPress probes under nested installations",
             regex!(r"(?:^|/)wp-(?:login\.php|admin(?:/|$)|content/plugins(?:/|$)|includes(?:/|$))")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.joomla_nested",
             RuleGroup::Joomla,
             "Block Joomla probes under nested installations",
-            regex!(r"(?:^|/)(?:administrator/(?:index\.php|manifests/files/joomla\.xml)|installation/(?:index\.php|configuration\.php-dist))$")
+            regex!(
+                r"(?:^|/)(?:administrator/(?:index\.php|manifests/files/joomla\.xml)|installation/(?:index\.php|configuration\.php-dist))$"
+            )
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.drupal_nested",
             RuleGroup::Drupal,
             "Block Drupal sites/default probes under nested installations",
             regex!(r"(?:^|/)sites/default(?:/|$)")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.magento_nested",
             RuleGroup::Magento,
             "Block Magento probes under nested installations",
             regex!(r"(?:^|/)(?:(?:downloader|shell)/index\.php|var/export/[A-Za-z0-9._-]+)$")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.php_shell_nested",
             RuleGroup::PhpShell,
             "Block common PHP web-shell filenames at any depth",
             regex!(r"(?:^|/)(?:c99|r57|phpinfo|shell|cmd|eval|b374k|wso)\.php$")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.debug_nested",
             RuleGroup::Debug,
             "Block common debug endpoints under nested routes",
             regex!(r"(?:^|/)(?:debug/pprof|_debug_toolbar|__clockwork|actuator)(?:/|$)")
         ),
+        #[cfg(feature = "regex")]
         deny!(
             "regex.ai_tools_nested",
             RuleGroup::AiTools,
             "Block nested AI developer-tool metadata",
             regex!(r"(?:^|/)\.(?:codex|cursor|claude|continue|copilot)(?:/|$)")
         ),
-        ]);
-        rules
-    };
+    ];
 
-    rules.into_iter().fold(RuleSet::new(), |rs, r| rs.push(r))
+    RuleSet {
+        rules,
+        ..RuleSet::new()
+    }
 }
 
 static DEFAULT_RULES_CELL: OnceLock<RuleSet> = OnceLock::new();
@@ -1541,7 +1562,7 @@ impl DefaultRulesProxy {
     /// Shared, process-wide compiled built-ins for the request path.
     ///
     /// First call compiles once (panics only if built-ins are invalid, which
-    /// is a crate bug). Later calls clone two [`std::sync::Arc`] rule tables.
+    /// is a crate bug). Later calls share the compiled tables via [`std::sync::Arc`].
     /// Use [`Self::get`] when rules need customisation before compile.
     pub fn compiled(&self) -> CompiledRuleSet {
         DEFAULT_COMPILED_RULES_CELL

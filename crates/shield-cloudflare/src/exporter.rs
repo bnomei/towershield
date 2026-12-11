@@ -7,7 +7,6 @@
 //! fail-closed: empty hostnames without [`crate::HostScope::AllHosts`]
 //! yield [`ExportError::MissingHostScope`].
 
-use thiserror::Error;
 use towershield_core::{
     matcher::PathMatcher,
     rule::{Rule, RuleDisposition},
@@ -15,7 +14,9 @@ use towershield_core::{
 };
 
 use crate::{
-    expression::{combine_expressions, compile_rule_expression, host_scope_expr},
+    expression::{
+        combine_expressions, combined_expression_len, compile_rule_expression, host_scope_expr,
+    },
     options::{CloudflareExportOptions, HostScope},
     output::{
         CloudflareApiRule, CloudflareApiRuleset, CloudflareOutput, ExportDiagnostic, ExportReport,
@@ -26,16 +27,13 @@ use crate::{
 ///
 /// Soft mismatches (segment approximation, skipped wildcards) become
 /// [`ExportDiagnostic`] entries inside a successful [`CloudflareOutput`].
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ExportError {
     /// Neither hostnames nor an explicit [`HostScope::AllHosts`] was set.
-    #[error("host scope required: set hostnames or call all_hosts()")]
     MissingHostScope,
     /// No enabled deny rules could be translated into Cloudflare fragments.
-    #[error("no exportable deny rules in rule set")]
     NoRules,
     /// A packed expression exceeded the plan character budget.
-    #[error("expression size {size} exceeds plan maximum {max} for rule group {index}")]
     ExpressionTooLong {
         /// Character length of the generated expression.
         size: usize,
@@ -45,7 +43,6 @@ pub enum ExportError {
         index: usize,
     },
     /// Packing produced more Cloudflare rules than the plan allows.
-    #[error("generated {count} Cloudflare rules but plan allows {max}")]
     TooManyRules {
         /// Number of Cloudflare rules after packing.
         count: usize,
@@ -53,6 +50,29 @@ pub enum ExportError {
         max: usize,
     },
 }
+
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingHostScope => {
+                f.write_str("host scope required: set hostnames or call all_hosts()")
+            }
+            Self::NoRules => f.write_str("no exportable deny rules in rule set"),
+            Self::ExpressionTooLong { size, max, index } => write!(
+                f,
+                "expression size {size} exceeds plan maximum {max} for rule group {index}"
+            ),
+            Self::TooManyRules { count, max } => {
+                write!(
+                    f,
+                    "generated {count} Cloudflare rules but plan allows {max}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
 
 /// Stateless offline exporter from portable rules to Cloudflare artifacts.
 ///
@@ -184,80 +204,58 @@ impl CloudflareExporter {
 
         // 4. Pack fragments into Cloudflare rules respecting plan limits.
         let mut cf_rules: Vec<CloudflareApiRule> = Vec::new();
-        let mut current_batch: Vec<String> = Vec::new();
         let max_len = caps.maximum_expression_length;
-
-        let build_expression =
-            |batch: &[String]| -> String { combine_expressions(batch, host_prefix) };
-
-        for frag in &fragments {
-            current_batch.push(frag.clone());
-            let expr = build_expression(&current_batch);
-            if expr.len() > max_len {
-                // Remove the last fragment and inspect what remains.
-                current_batch.pop();
-                if current_batch.is_empty() {
-                    // Single fragment already exceeds the limit – include it
-                    // with a diagnostic, flush, and move on without re-adding.
-                    diagnostics.push(ExportDiagnostic {
-                        rule_id: "packing".into(),
-                        message: format!(
-                            "Single rule expression length {} exceeds plan maximum {}.",
-                            expr.len(),
-                            max_len
-                        ),
-                        suggestion: Some("Upgrade plan or simplify the rule.".into()),
-                    });
-                    let single_expr = build_expression(std::slice::from_ref(frag));
-                    cf_rules.push(CloudflareApiRule {
-                        description: format!(
-                            "{}: block scanner paths (part {})",
-                            options.rule_name_prefix,
-                            cf_rules.len() + 1
-                        ),
-                        expression: single_expr,
-                        action: options.action.as_str().to_owned(),
-                        enabled: true,
-                    });
-                    // current_batch is already empty; continue to next fragment.
-                } else {
-                    // Flush the batch collected so far (without the current frag).
-                    let flush_expr = build_expression(&current_batch);
-                    cf_rules.push(CloudflareApiRule {
-                        description: format!(
-                            "{}: block scanner paths (part {})",
-                            options.rule_name_prefix,
-                            cf_rules.len() + 1
-                        ),
-                        expression: flush_expr,
-                        action: options.action.as_str().to_owned(),
-                        enabled: true,
-                    });
-                    // Start a fresh batch with the current fragment.
-                    current_batch = vec![frag.clone()];
-                }
+        let mut rule_count = 0;
+        let mut flush = |batch: &[String]| {
+            rule_count += 1;
+            if rule_count > caps.maximum_rules {
+                return; // Continue packing for the exact TooManyRules count.
             }
-        }
-
-        // Flush the remaining batch.
-        if !current_batch.is_empty() {
-            let expr = build_expression(&current_batch);
             cf_rules.push(CloudflareApiRule {
                 description: format!(
                     "{}: block scanner paths (part {})",
-                    options.rule_name_prefix,
-                    cf_rules.len() + 1
+                    options.rule_name_prefix, rule_count
                 ),
-                expression: expr,
+                expression: combine_expressions(batch, host_prefix),
                 action: options.action.as_str().to_owned(),
                 enabled: true,
             });
+        };
+
+        let mut start = 0;
+        let mut fragment_bytes = 0;
+        for (i, frag) in fragments.iter().enumerate() {
+            fragment_bytes += frag.len();
+            let size = combined_expression_len(i - start + 1, fragment_bytes, host_prefix);
+            if size <= max_len {
+                continue;
+            }
+            if i == start {
+                diagnostics.push(ExportDiagnostic {
+                    rule_id: "packing".into(),
+                    message: format!(
+                        "Single rule expression length {size} exceeds plan maximum {max_len}."
+                    ),
+                    suggestion: Some("Upgrade plan or simplify the rule.".into()),
+                });
+                flush(&fragments[start..=i]);
+                start = i + 1;
+                fragment_bytes = 0;
+            } else {
+                flush(&fragments[start..i]);
+                // Carry the fragment into the next batch without rechecking it as a singleton.
+                start = i;
+                fragment_bytes = frag.len();
+            }
+        }
+        if start < fragments.len() {
+            flush(&fragments[start..]);
         }
 
         // 5. Check rule count limit.
-        if cf_rules.len() > caps.maximum_rules {
+        if rule_count > caps.maximum_rules {
             return Err(ExportError::TooManyRules {
-                count: cf_rules.len(),
+                count: rule_count,
                 max: caps.maximum_rules,
             });
         }
@@ -278,13 +276,13 @@ impl CloudflareExporter {
             description: options.ruleset_description.clone(),
             kind: "custom".to_owned(),
             phase: "http_request_firewall_custom".to_owned(),
-            rules: cf_rules.clone(),
+            rules: cf_rules,
         };
 
         let report = ExportReport {
             included_rule_ids: included,
             disabled_rule_ids: disabled,
-            cloudflare_rule_count: cf_rules.len(),
+            cloudflare_rule_count: api_ruleset.rules.len(),
             expression_lengths,
             used_regex,
             hostname_scope,

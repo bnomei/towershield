@@ -50,7 +50,9 @@ impl<'a> InspectionPath<'a> {
     /// the module docs for `%2F` and double-encoding boundaries.
     pub fn new(raw: &'a str) -> Self {
         let decoded = percent_decode_once(raw);
-        let has_ascii_uppercase = decoded.bytes().any(|byte| byte.is_ascii_uppercase());
+        let has_ascii_uppercase = decoded
+            .bytes()
+            .fold(false, |upper, b| upper | b.is_ascii_uppercase());
         InspectionPath {
             raw,
             decoded,
